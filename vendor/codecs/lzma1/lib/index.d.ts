@@ -1,0 +1,158 @@
+/**
+ * @license
+ * Copyright Filip Seman
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
+import { type BinaryInput } from "./lzma.js";
+import { type CompressAsyncOptions, type CompressionMode, type CompressionOptions, type DecompressAsyncOptions, type DecompressionOptions, type RawLzma1AsyncOptions, type RawLzma1Options, type RawLzma2AsyncOptions, type RawLzma2Options } from "./options.js";
+export { CRC32_TABLE } from "./crc32.js";
+export { type BinaryInput, LZMA } from "./lzma.js";
+export { MemoryLimitError } from "./memory-limit.js";
+export type { AsyncProgressOptions, CompressAsyncOptions, CompressionMode, CompressionOptions, DecompressAsyncOptions, DecompressionOptions, OutputLimitOptions, ProgressEventArgs, RawLzma1AsyncOptions, RawLzma1Options, RawLzma2AsyncOptions, RawLzma2Options } from "./options.js";
+export { OutputLimitError } from "./output-limit.js";
+export { DecompressRawLzma1, DecompressRawLzma2 } from "./raw-web-streams.js";
+export { Compress, Decompress } from "./web-streams.js";
+/**
+ * Compresses data into the `.lzma` format.
+ *
+ * @param data Data to compress
+ * @param mode Compression level (1-9, default 5) or options
+ * @returns Compressed data
+ */
+export declare function compress(data: BinaryInput, mode?: CompressionMode | CompressionOptions): Uint8Array;
+/**
+ * Compresses data into the `.lzma` format, pausing regularly to await
+ * `onProgressAsync`. The callback can update a progress bar, yield so that
+ * a web page stays responsive, or cancel by throwing.
+ *
+ * The output is the same as `compress(data, mode)`. Without
+ * `onProgressAsync`, the whole compression runs before the promise is
+ * returned.
+ *
+ * @param data Data to compress; the caller can read it but must not modify it
+ *        until the returned promise has settled
+ * @param mode Compression level (1-9, default 5) or options
+ * @returns Compressed data
+ * @throws {RangeError} If an option is invalid (the promise rejects)
+ * @throws Any error that `onProgressAsync` throws
+ */
+export declare function compressAsync(data: BinaryInput, mode?: CompressionMode | CompressAsyncOptions): Promise<Uint8Array>;
+/**
+ * Compresses a string, encoded as UTF-8, into the `.lzma` format.
+ *
+ * @param data String to compress
+ * @param mode Compression level (1-9, default 5) or options
+ * @returns Compressed data
+ */
+export declare function compressString(data: string, mode?: CompressionMode | CompressionOptions): Uint8Array;
+/**
+ * Decompresses `.lzma` data.
+ *
+ * @param data Compressed data
+ * @param options See `DecompressionOptions`
+ * @returns Decompressed data
+ * @throws {RangeError} If an option is invalid
+ * @throws {OutputLimitError} If the output would exceed `maxOutputLength`
+ * @throws {Error} If the data is truncated or corrupted
+ */
+export declare function decompress(data: BinaryInput, options?: DecompressionOptions): Uint8Array;
+/**
+ * Decompresses `.lzma` data, pausing regularly to await `onProgressAsync`.
+ * The callback can update a progress bar, yield so that a web page stays
+ * responsive, or cancel by throwing.
+ *
+ * The output is the same as `decompress(data, options)`. Without
+ * `onProgressAsync`, the whole decompression runs before the promise is
+ * returned.
+ *
+ * @param data Compressed data; the caller can read it but must not modify it
+ *        until the returned promise has settled
+ * @param options See `DecompressAsyncOptions`
+ * @returns Decompressed data
+ * @throws {RangeError} If an option is invalid (the promise rejects)
+ * @throws {OutputLimitError} If the output would exceed `maxOutputLength` (the promise rejects)
+ * @throws {Error} If the data is truncated or corrupted (the promise rejects)
+ * @throws Any error that `onProgressAsync` throws
+ */
+export declare function decompressAsync(data: BinaryInput, options?: DecompressAsyncOptions): Promise<Uint8Array>;
+/**
+ * Decompresses `.lzma` data into a string. The data is decoded as UTF-8,
+ * and each invalid sequence becomes U+FFFD; use `decompress` for binary data.
+ *
+ * @param data Compressed data
+ * @param options See `DecompressionOptions`
+ * @returns Decompressed string
+ * @throws {RangeError} If an option is invalid
+ * @throws {OutputLimitError} If the output would exceed `maxOutputLength`
+ * @throws {Error} If the data is truncated or corrupted
+ */
+export declare function decompressString(data: BinaryInput, options?: DecompressionOptions): string;
+/**
+ * Decompresses raw LZMA1 data, which has no `.lzma` header. Its properties
+ * come from the container, e.g. a 7z archive. An end marker before a known
+ * size is an error, as in `decompress` by default.
+ *
+ * @param data Compressed data
+ * @param options Properties of the data, its uncompressed size if known,
+ *        a memory limit and an output limit
+ * @returns Decompressed data
+ * @throws {RangeError} If an option is invalid
+ * @throws {MemoryLimitError} If decoding would need more memory than `memoryLimitKb`
+ * @throws {OutputLimitError} If the output would exceed `maxOutputLength`
+ * @throws {Error} If the data is truncated or corrupted
+ */
+export declare function decompressRawLzma1(data: BinaryInput, options: RawLzma1Options): Uint8Array;
+/**
+ * Decompresses raw LZMA1 data like `decompressRawLzma1`, pausing regularly
+ * to await `onProgressAsync`. The callback can update a progress bar, yield
+ * so that a web page stays responsive, or cancel by throwing.
+ *
+ * The output is the same as `decompressRawLzma1(data, options)`. Without
+ * `onProgressAsync`, the whole decompression runs before the promise is
+ * returned.
+ *
+ * @param data Compressed data; the caller can read it but must not modify it
+ *        until the returned promise has settled
+ * @param options Properties of the data, its uncompressed size if known,
+ *        a memory limit and an output limit
+ * @returns Decompressed data
+ * @throws {RangeError} If an option is invalid (the promise rejects)
+ * @throws {MemoryLimitError} If decoding would need more memory than `memoryLimitKb` (the promise rejects)
+ * @throws {OutputLimitError} If the output would exceed `maxOutputLength` (the promise rejects)
+ * @throws {Error} If the data is truncated or corrupted (the promise rejects)
+ * @throws Any error that `onProgressAsync` throws
+ */
+export declare function decompressRawLzma1Async(data: BinaryInput, options: RawLzma1AsyncOptions): Promise<Uint8Array>;
+/**
+ * Decompresses raw LZMA2 data, the format inside `.xz` blocks and 7z LZMA2
+ * entries. Its dictionary size comes from the container.
+ *
+ * @param data Compressed data
+ * @param options Dictionary size, a memory limit, and an output limit
+ * @returns Decompressed data
+ * @throws {RangeError} If an option is invalid
+ * @throws {MemoryLimitError} If decoding would need more memory than `memoryLimitKb`
+ * @throws {OutputLimitError} If the output would exceed `maxOutputLength`
+ * @throws {Error} If the data is truncated or corrupted
+ */
+export declare function decompressRawLzma2(data: BinaryInput, options: RawLzma2Options): Uint8Array;
+/**
+ * Decompresses raw LZMA2 data like `decompressRawLzma2`, pausing regularly
+ * to await `onProgressAsync`. The callback can update a progress bar, yield
+ * so that a web page stays responsive, or cancel by throwing.
+ *
+ * The output is the same as `decompressRawLzma2(data, options)`. Without
+ * `onProgressAsync`, the whole decompression runs before the promise is
+ * returned.
+ *
+ * @param data Compressed data; the caller can read it but must not modify it
+ *        until the returned promise has settled
+ * @param options Dictionary size, a memory limit, and an output limit
+ * @returns Decompressed data
+ * @throws {RangeError} If an option is invalid (the promise rejects)
+ * @throws {MemoryLimitError} If decoding would need more memory than `memoryLimitKb` (the promise rejects)
+ * @throws {OutputLimitError} If the output would exceed `maxOutputLength` (the promise rejects)
+ * @throws {Error} If the data is truncated or corrupted (the promise rejects)
+ * @throws Any error that `onProgressAsync` throws
+ */
+export declare function decompressRawLzma2Async(data: BinaryInput, options: RawLzma2AsyncOptions): Promise<Uint8Array>;

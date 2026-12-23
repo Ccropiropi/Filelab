@@ -1,0 +1,53 @@
+﻿{
+    "generatedAt":  "2026-12-24T05:54:49.4196552+07:00",
+    "codecs":  {
+                   "lzma1":  "0.8.0",
+                   "brotli-wasm":  "3.0.1",
+                   "fflate":  "0.8.4",
+                   "@bokuweb/zstd-wasm":  "0.0.28",
+                   "lzma-wasm":  "1.0.7"
+               },
+    "parsers":  {
+                    "javascript-obfuscator":  "5.12.2",
+                    "pdfjs-dist":  "5.4.149"
+                },
+    "editors":  {
+                    "style-mod":  "4.1.5",
+                    "@codemirror/lint":  "6.9.8",
+                    "@codemirror/lang-python":  "6.2.1",
+                    "@codemirror/autocomplete":  "6.20.4",
+                    "@codemirror/lang-css":  "6.3.1",
+                    "@lezer/javascript":  "1.5.8",
+                    "@codemirror/search":  "6.7.3",
+                    "crelt":  "1.0.7",
+                    "@lezer/lr":  "1.4.14",
+                    "@lezer/xml":  "1.0.7",
+                    "@lezer/highlight":  "1.2.5",
+                    "@lezer/common":  "1.5.7",
+                    "codemirror":  "6.0.2",
+                    "@codemirror/lang-rust":  "6.0.2",
+                    "@codemirror/lang-json":  "6.0.2",
+                    "@codemirror/lang-xml":  "6.1.0",
+                    "@codemirror/lang-cpp":  "6.0.3",
+                    "@lezer/html":  "1.3.14",
+                    "@codemirror/theme-one-dark":  "6.1.3",
+                    "@codemirror/state":  "6.7.6",
+                    "@codemirror/lang-javascript":  "6.2.5",
+                    "@codemirror/lang-markdown":  "6.5.3",
+                    "@codemirror/commands":  "6.11.2",
+                    "@lezer/rust":  "1.0.3",
+                    "@codemirror/language":  "6.13.1",
+                    "@codemirror/streamparser":  "6.0.0",
+                    "@lezer/css":  "1.3.9",
+                    "@lezer/json":  "1.0.3",
+                    "@codemirror/view":  "6.44.4",
+                    "@codemirror/lang-java":  "6.0.3",
+                    "@lezer/python":  "1.1.22",
+                    "w3c-keyname":  "2.2.8",
+                    "@lezer/markdown":  "1.8.3",
+                    "@codemirror/lang-html":  "6.4.12",
+                    "@lezer/java":  "1.2.4",
+                    "@marijn/find-cluster-break":  "1.0.4",
+                    "@lezer/cpp":  "1.1.6"
+                }
+}

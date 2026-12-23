@@ -1,0 +1,106 @@
+# Guarded switch
+
+class Example {
+  static long positiveX(Object input, boolean when) {
+    return switch (input) {
+      case Point(long x, _) when when -> x;
+      default -> 0;
+    };
+  }
+  static boolean isPoint(Object input) {
+    return input instanceof Point(_, _);
+  }
+}
+
+==>
+
+Program(ClassDeclaration(class,Definition,ClassBody(
+  MethodDeclaration(Modifiers(static),PrimitiveType,Definition,FormalParameters(
+    FormalParameter(TypeName,Definition),
+    FormalParameter(PrimitiveType,Definition)
+  ),Block(
+    ReturnStatement(return,SwitchExpression(switch,ParenthesizedExpression(Identifier),SwitchBlock(
+      SwitchRule(SwitchLabel(case,
+        RecordPattern(TypeName,TypePattern(PrimitiveType,Definition),UnnamedPattern(_)),
+        when,Identifier
+      ),ExpressionStatement(Identifier)),
+      SwitchRule(SwitchLabel(default),ExpressionStatement(IntegerLiteral))))))),
+  MethodDeclaration(Modifiers(static),PrimitiveType,Definition,FormalParameters(FormalParameter(TypeName,Definition)),Block(
+    ReturnStatement(return,InstanceofExpression(
+      Identifier,instanceof,RecordPattern(TypeName,UnnamedPattern(_),UnnamedPattern(_)))))))))
+
+# Instanceof pattern
+
+class Q {
+  static boolean isPoint(Object input) {
+    return input instanceof Point(_, _);
+  }
+}
+
+==>
+
+Program(ClassDeclaration(class,Definition,ClassBody(
+  MethodDeclaration(Modifiers(static),PrimitiveType,Definition,
+    FormalParameters(FormalParameter(TypeName,Definition)),
+    Block(
+      ReturnStatement(return,InstanceofExpression(
+        Identifier,instanceof,RecordPattern(TypeName,UnnamedPattern(_),UnnamedPattern(_)))))))))
+
+# Nested record patterns
+
+class Example {
+  boolean matches(Object input) {
+    return input instanceof Box(Point(var x, var _));
+  }
+}
+
+==>
+
+Program(ClassDeclaration(class,Definition,ClassBody(
+  MethodDeclaration(PrimitiveType,Definition,FormalParameters(FormalParameter(TypeName,Definition)),Block(
+    ReturnStatement(return,InstanceofExpression(
+      Identifier,
+      instanceof,
+      RecordPattern(TypeName,RecordPattern(TypeName,InferredPattern(var,Definition),InferredPattern(var,UnnamedPattern(_)))))))))))
+
+# Empty Record Pattern
+
+class Example {
+  int select(Object input) {
+    return switch (input) {
+      case Empty() -> 0;
+      case String _, Integer _ -> 1;
+      default -> 2;
+    };
+  }
+}
+
+==>
+
+Program(ClassDeclaration(class,Definition,ClassBody(
+  MethodDeclaration(PrimitiveType,Definition,FormalParameters(FormalParameter(TypeName,Definition)),Block(
+    ReturnStatement(return,SwitchExpression(switch,ParenthesizedExpression(Identifier),SwitchBlock(
+      SwitchRule(SwitchLabel(case,RecordPattern(TypeName)),ExpressionStatement(IntegerLiteral)),
+      SwitchRule(SwitchLabel(case,TypePattern(TypeName,UnnamedPattern(_)),TypePattern(TypeName,UnnamedPattern(_))),
+        ExpressionStatement(IntegerLiteral)),
+      SwitchRule(SwitchLabel(default),ExpressionStatement(IntegerLiteral))))))))))
+
+# Case default
+
+class Example {
+  static int length(Object input) {
+    return switch (input) {
+      case String s -> s.length();
+      case null, default -> 0;
+    };
+  }
+}
+
+==>
+
+Program(ClassDeclaration(class,Definition,ClassBody(
+  MethodDeclaration(Modifiers(static),PrimitiveType,Definition,FormalParameters(FormalParameter(TypeName,Definition)),Block(
+    ReturnStatement(return,SwitchExpression(switch,ParenthesizedExpression(Identifier),SwitchBlock(
+      SwitchRule(SwitchLabel(case,TypePattern(TypeName,Definition)),
+        ExpressionStatement(MethodInvocation(Identifier,MethodName(Identifier),ArgumentList))),
+      SwitchRule(SwitchLabel(case,null,default),ExpressionStatement(IntegerLiteral))))))))))

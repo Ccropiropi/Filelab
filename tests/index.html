@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FILELAB Automated Test Suite</title>
+    <script type="importmap">
+    {
+        "imports": {
+            "codemirror": "/vendor/editors/packages/codemirror/dist/index.js",
+            "@codemirror/state": "/vendor/editors/packages/@codemirror__state/dist/index.js",
+            "@codemirror/view": "/vendor/editors/packages/@codemirror__view/dist/index.js",
+            "@codemirror/commands": "/vendor/editors/packages/@codemirror__commands/dist/index.js",
+            "@codemirror/language": "/vendor/editors/packages/@codemirror__language/dist/index.js",
+            "@codemirror/search": "/vendor/editors/packages/@codemirror__search/dist/index.js",
+            "@codemirror/autocomplete": "/vendor/editors/packages/@codemirror__autocomplete/dist/index.js",
+            "@codemirror/lint": "/vendor/editors/packages/@codemirror__lint/dist/index.js",
+            "@codemirror/theme-one-dark": "/vendor/editors/packages/@codemirror__theme-one-dark/dist/index.js",
+            "@codemirror/lang-javascript": "/vendor/editors/packages/@codemirror__lang-javascript/dist/index.js",
+            "@codemirror/lang-python": "/vendor/editors/packages/@codemirror__lang-python/dist/index.js",
+            "@codemirror/lang-java": "/vendor/editors/packages/@codemirror__lang-java/dist/index.js",
+            "@codemirror/lang-cpp": "/vendor/editors/packages/@codemirror__lang-cpp/dist/index.js",
+            "@codemirror/lang-rust": "/vendor/editors/packages/@codemirror__lang-rust/dist/index.js",
+            "@codemirror/lang-json": "/vendor/editors/packages/@codemirror__lang-json/dist/index.js",
+            "@codemirror/lang-html": "/vendor/editors/packages/@codemirror__lang-html/dist/index.js",
+            "@codemirror/lang-xml": "/vendor/editors/packages/@codemirror__lang-xml/dist/index.js",
+            "@codemirror/lang-markdown": "/vendor/editors/packages/@codemirror__lang-markdown/dist/index.js",
+            "@marijn/find-cluster-break": "/vendor/editors/packages/@marijn__find-cluster-break/src/index.js",
+            "crelt": "/vendor/editors/packages/crelt/index.js",
+            "style-mod": "/vendor/editors/packages/style-mod/src/style-mod.js",
+            "w3c-keyname": "/vendor/editors/packages/w3c-keyname/index.js",
+            "@lezer/common": "/vendor/editors/packages/@lezer__common/dist/index.js",
+            "@lezer/lr": "/vendor/editors/packages/@lezer__lr/dist/index.js",
+            "@lezer/highlight": "/vendor/editors/packages/@lezer__highlight/dist/index.js",
+            "@codemirror/streamparser": "/vendor/editors/packages/@codemirror__streamparser/dist/index.js",
+            "@lezer/javascript": "/vendor/editors/packages/@lezer__javascript/dist/index.js",
+            "@lezer/python": "/vendor/editors/packages/@lezer__python/dist/index.js",
+            "@lezer/java": "/vendor/editors/packages/@lezer__java/dist/index.js",
+            "@lezer/cpp": "/vendor/editors/packages/@lezer__cpp/dist/index.js",
+            "@lezer/rust": "/vendor/editors/packages/@lezer__rust/dist/index.js",
+            "@lezer/json": "/vendor/editors/packages/@lezer__json/dist/index.js",
+            "@lezer/css": "/vendor/editors/packages/@lezer__css/dist/index.js",
+            "@lezer/html": "/vendor/editors/packages/@lezer__html/dist/index.js",
+            "@codemirror/lang-css": "/vendor/editors/packages/@codemirror__lang-css/dist/index.js",
+            "@lezer/xml": "/vendor/editors/packages/@lezer__xml/dist/index.js",
+            "@lezer/markdown": "/vendor/editors/packages/@lezer__markdown/dist/index.js"
+        }
+    }
+    </script>
+    <style>
+        body { font-family: ui-monospace, Consolas, monospace; background: #0d1117; color: #e6edf3; padding: 24px; }
+        .summary { padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; background: #161b22; border: 1px solid #30363d; }
+        .pass { color: #3fb950; }
+        .fail { color: #f85149; }
+        pre { background: #161b22; padding: 12px; border-radius: 6px; overflow: auto; }
+        .row { padding: 6px 0; border-bottom: 1px solid #21262d; }
+    </style>
+</head>
+<body>
+    <h1>FILELAB Automated Test Suite</h1>
+    <div id="summary" class="summary">Running tests...</div>
+    <div id="results"></div>
+    <script type="module">
+        import { TestSuite } from "./runner.js";
+        import { registerEncodingTests } from "./roundtrip/encoding.test.js";
+
+        const suite = new TestSuite();
+        registerEncodingTests(suite);
+
+        const optionalModules = [
+            ["./roundtrip/languages.test.js", "registerLanguageTests"],
+            ["./roundtrip/compression.test.js", "registerCompressionTests"],
+            ["./security/crypto.test.js", "registerCryptoTests"],
+            ["./unit/obfuscation.test.js", "registerObfuscationTests"],
+            ["./integration/pipeline.test.js", "registerIntegrationTests"]
+        ];
+
+        for (const [path, exportName] of optionalModules) {
+            try {
+                const mod = await import(path);
+                if (typeof mod[exportName] === "function") {
+                    mod[exportName](suite);
+                }
+            } catch (err) {
+                if (!String(err?.message || "").includes("Failed to fetch") && !String(err?.message || "").includes("404")) {
+                    console.warn("Optional test module issue:", path, err);
+                }
+            }
+        }
+
+        const resultsEl = document.getElementById("results");
+        const summaryEl = document.getElementById("summary");
+
+        const report = await suite.runAll((rec) => {
+            const div = document.createElement("div");
+            div.className = "row";
+            div.innerHTML = `<strong class="${rec.status === "PASS" ? "pass" : "fail"}">[${rec.status}]</strong> [${rec.suite}] ${rec.name} (${rec.ms} ms)${rec.error ? `<pre class="fail">${rec.error}</pre>` : ""}`;
+            resultsEl.appendChild(div);
+        });
+
+        window.__FILELAB_TEST_REPORT__ = report;
+        summaryEl.innerHTML = `Total: <strong>${report.total}</strong> | Passed: <strong class="pass">${report.passed}</strong> | Failed: <strong class="${report.failed ? "fail" : "pass"}">${report.failed}</strong> | Duration: ${report.durationMs} ms`;
+        document.body.dataset.testStatus = report.failed === 0 ? "PASS" : "FAIL";
+    </script>
+</body>
+</html>
