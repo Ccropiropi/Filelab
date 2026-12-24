@@ -1,9 +1,9 @@
 /**
  * FILELAB Compression Engine — Multi-File ZIP Archive Adapter
- * Supports directory hierarchies, MIME/filename metadata preservation, and extraction.
+ * Enforces central-directory & cumulative decompression byte limits before allocation.
  */
 import { zipSync, unzipSync } from "../../../vendor/codecs/fflate/esm/browser.js";
-import { toUint8Array, ValidationError } from "../../core/validation.js";
+import { resolveMaxDecompressedBytes, toUint8Array, ValidationError } from "../../core/validation.js";
 
 function normalizeArchivePath(rawPath, includeDirectories = true) {
     const cleaned = String(rawPath || "file.bin")
@@ -24,9 +24,6 @@ export const zipAdapter = {
     levelRange: { min: 0, max: 9, default: 6 },
     supportsMultiFile: true,
 
-    /**
-     * Compress either a single binary input or an array of { path, data, mime? } entries.
-     */
     async compress(input, options = {}) {
         const level = Math.max(0, Math.min(9, Number(options.level ?? 6)));
         const includeDirs = options.includeDirectories !== false;
@@ -61,11 +58,44 @@ export const zipAdapter = {
 
     /**
      * Decompress a single-entry ZIP to Uint8Array, or return entries map when returnEntries: true.
+     * Pre-validates declared entry sizes against maxOutputBytes BEFORE inflating buffers.
      */
     async decompress(input, options = {}) {
         const bytes = await toUint8Array(input);
         if (bytes.length === 0) throw new ValidationError("Cannot extract empty ZIP archive");
-        const unpacked = unzipSync(bytes);
+
+        const maxOutputBytes = resolveMaxDecompressedBytes(options);
+        const maxEntries = Number(options.maxEntries ?? 10_000);
+        let entryCount = 0;
+        let declaredTotal = 0;
+
+        const unpacked = unzipSync(bytes, {
+            filter: (info) => {
+                entryCount++;
+                if (entryCount > maxEntries) {
+                    throw new ValidationError(`ZIP archive exceeds maximum entry count (${maxEntries})`);
+                }
+                const sz = Number(info.originalSize || 0);
+                declaredTotal += sz;
+                if (sz > maxOutputBytes || declaredTotal > maxOutputBytes) {
+                    throw new ValidationError(
+                        `ZIP archive uncompressed size exceeds safety limit (${maxOutputBytes} bytes)`
+                    );
+                }
+                return true;
+            }
+        });
+
+        let actualTotal = 0;
+        for (const v of Object.values(unpacked)) {
+            actualTotal += v.byteLength;
+            if (actualTotal > maxOutputBytes) {
+                throw new ValidationError(
+                    `ZIP archive actual extracted bytes exceed safety limit (${maxOutputBytes} bytes)`
+                );
+            }
+        }
+
         if (options.returnEntries) {
             return unpacked;
         }
@@ -84,11 +114,18 @@ export const zipAdapter = {
 
     async listEntries(input) {
         const bytes = await toUint8Array(input);
-        const unpacked = unzipSync(bytes);
-        return Object.entries(unpacked).map(([path, data]) => ({
-            path,
-            size: data.byteLength,
-            isDirectory: path.endsWith("/")
-        }));
+        const entries = [];
+        unzipSync(bytes, {
+            filter: (info) => {
+                entries.push({
+                    path: info.name,
+                    size: info.originalSize,
+                    compressedSize: info.size,
+                    isDirectory: info.name.endsWith("/")
+                });
+                return false; // Inspect central directory only without inflating payloads
+            }
+        });
+        return entries;
     }
 };

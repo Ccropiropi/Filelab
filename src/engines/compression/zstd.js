@@ -2,7 +2,7 @@
  * FILELAB Compression Engine — Zstandard WASM Adapter
  */
 import { init as initZstd, compress as zstdCompress, decompress as zstdDecompress } from "../../../vendor/codecs/zstd-wasm/dist/web/index.web.js";
-import { toUint8Array, ValidationError } from "../../core/validation.js";
+import { resolveMaxDecompressedBytes, toUint8Array, ValidationError } from "../../core/validation.js";
 
 let zstdReady = null;
 
@@ -28,10 +28,15 @@ export const zstdAdapter = {
         return zstdCompress(bytes, level);
     },
 
-    async decompress(input) {
+    async decompress(input, options = {}) {
         await ensureZstd();
         const bytes = await toUint8Array(input);
         if (bytes.length === 0) throw new ValidationError("Cannot decompress empty Zstd input");
-        return zstdDecompress(bytes);
+        const maxOutputBytes = resolveMaxDecompressedBytes(options);
+        const out = zstdDecompress(bytes);
+        if (out.byteLength > maxOutputBytes) {
+            throw new ValidationError(`Decompressed Zstd output (${out.byteLength} B) exceeds safety limit (${maxOutputBytes} B)`);
+        }
+        return out;
     }
 };

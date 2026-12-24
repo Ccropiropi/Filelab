@@ -9,7 +9,10 @@ import { AuthenticationError, MissingDeviceKeyError, ValidationError } from "../
 
 const ACTIVE_DEVICE_KEY_SETTING = "active_device_key_id";
 const B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-const PBKDF2_ITERATIONS = 600000;
+
+export const MIN_PBKDF2_ITERATIONS = 10_000;
+export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
+export const MAX_PBKDF2_ITERATIONS = 2_000_000;
 
 function bytesToBase64(bytes) {
     let bin = "";
@@ -17,15 +20,40 @@ function bytesToBase64(bytes) {
     return btoa(bin);
 }
 
-function base64ToBytes(b64) {
-    const bin = atob(b64);
+export function strictBase64ToBytes(b64, label, { exactLength = null, minLength = 0, maxLength = 4096 } = {}) {
+    if (typeof b64 !== "string" || !b64.length) {
+        throw new ValidationError(`Missing or non-string ${label}`);
+    }
+    let bin;
+    try {
+        bin = atob(b64);
+    } catch {
+        throw new ValidationError(`Invalid base64 encoding in ${label}`);
+    }
+    if (exactLength !== null && bin.length !== exactLength) {
+        throw new ValidationError(`${label} length must be ${exactLength} bytes, got ${bin.length}`);
+    }
+    if (bin.length < minLength || bin.length > maxLength) {
+        throw new ValidationError(`${label} length (${bin.length}) outside valid bounds [${minLength}, ${maxLength}]`);
+    }
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
 }
 
+export function validatePbkdf2Iterations(iterations) {
+    if (typeof iterations !== "number" || !Number.isInteger(iterations)) {
+        throw new ValidationError("PBKDF2 iteration count must be an integer");
+    }
+    if (iterations < MIN_PBKDF2_ITERATIONS || iterations > MAX_PBKDF2_ITERATIONS) {
+        throw new ValidationError(
+            `PBKDF2 iteration count (${iterations}) outside allowed range [${MIN_PBKDF2_ITERATIONS}, ${MAX_PBKDF2_ITERATIONS}]`
+        );
+    }
+    return iterations;
+}
+
 function formatRecoverySecret(rawBytes) {
-    // Encode 32 bytes -> 52 Base32 chars grouped as FLAB-XXXX-XXXX-...
     let bits = 0;
     let val = 0;
     let chars = "";
@@ -51,11 +79,12 @@ function parseRecoverySecretBytes(recoveryString) {
     return new TextEncoder().encode(normalized);
 }
 
-async function deriveRecoveryKek(recoveryString, saltBytes, iterations = PBKDF2_ITERATIONS) {
+async function deriveRecoveryKek(recoveryString, saltBytes, iterations = DEFAULT_PBKDF2_ITERATIONS) {
+    const validIterations = validatePbkdf2Iterations(iterations);
     const secretBytes = parseRecoverySecretBytes(recoveryString);
     const baseKey = await crypto.subtle.importKey("raw", secretBytes, "PBKDF2", false, ["deriveKey"]);
     return crypto.subtle.deriveKey(
-        { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+        { name: "PBKDF2", salt: saltBytes, iterations: validIterations, hash: "SHA-256" },
         baseKey,
         { name: "AES-GCM", length: 256 },
         false,
@@ -63,8 +92,12 @@ async function deriveRecoveryKek(recoveryString, saltBytes, iterations = PBKDF2_
     );
 }
 
-function buildWrapAad(fileId, scopeLabel) {
-    return new TextEncoder().encode(`FILELAB-WRAP-v1|${fileId}|${scopeLabel}`);
+function buildDeviceWrapAad(fileId, deviceKeyId) {
+    return new TextEncoder().encode(`FILELAB-WRAP-v1|${fileId}|device:${deviceKeyId}`);
+}
+
+function buildRecoveryWrapAad(fileId, kdf, iterations, saltB64) {
+    return new TextEncoder().encode(`FILELAB-WRAP-v1|${fileId}|recovery|${kdf}|${iterations}|${saltB64}`);
 }
 
 /**
@@ -73,7 +106,7 @@ function buildWrapAad(fileId, scopeLabel) {
 export async function createDeviceKeyRecord(label = "Primary Device Key") {
     const key = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 },
-        false, // Non-extractable
+        false,
         ["wrapKey", "unwrapKey"]
     );
     const id = crypto.randomUUID ? crypto.randomUUID() : `dk_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
@@ -178,15 +211,22 @@ export function buildRecoverySheetText(recoveryKey, metadata = {}) {
 export async function generateFileDek() {
     return crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 },
-        true, // Must be wrappable into container envelope
+        true,
         ["encrypt", "decrypt"]
     );
 }
 
 /**
  * Wrap a DEK using the Device Key (and optionally a Recovery Key).
+ * Binds KDF parameters in recovery wrap AAD and returns authenticated kdfParams.
  */
-export async function wrapDek({ dek, fileId, deviceKeyRecord, recoveryKey = null, pbkdf2Iterations = PBKDF2_ITERATIONS }) {
+export async function wrapDek({
+    dek,
+    fileId,
+    deviceKeyRecord,
+    recoveryKey = null,
+    pbkdf2Iterations = DEFAULT_PBKDF2_ITERATIONS
+}) {
     const devIv = crypto.getRandomValues(new Uint8Array(12));
     const devWrappedBuf = await crypto.subtle.wrapKey(
         "raw",
@@ -195,7 +235,7 @@ export async function wrapDek({ dek, fileId, deviceKeyRecord, recoveryKey = null
         {
             name: "AES-GCM",
             iv: devIv,
-            additionalData: buildWrapAad(fileId, `device:${deviceKeyRecord.id}`),
+            additionalData: buildDeviceWrapAad(fileId, deviceKeyRecord.id),
             tagLength: 128
         }
     );
@@ -207,9 +247,14 @@ export async function wrapDek({ dek, fileId, deviceKeyRecord, recoveryKey = null
     };
 
     let wrappedRecovery = null;
+    let recoveryKdfParams = null;
+
     if (recoveryKey && recoveryKey.trim()) {
+        const validIterations = validatePbkdf2Iterations(pbkdf2Iterations);
+        const kdf = "PBKDF2-SHA-256";
         const salt = crypto.getRandomValues(new Uint8Array(16));
-        const recKek = await deriveRecoveryKek(recoveryKey, salt, pbkdf2Iterations);
+        const saltB64 = bytesToBase64(salt);
+        const recKek = await deriveRecoveryKek(recoveryKey, salt, validIterations);
         const recIv = crypto.getRandomValues(new Uint8Array(12));
         const recWrappedBuf = await crypto.subtle.wrapKey(
             "raw",
@@ -218,40 +263,42 @@ export async function wrapDek({ dek, fileId, deviceKeyRecord, recoveryKey = null
             {
                 name: "AES-GCM",
                 iv: recIv,
-                additionalData: buildWrapAad(fileId, "recovery"),
+                additionalData: buildRecoveryWrapAad(fileId, kdf, validIterations, saltB64),
                 tagLength: 128
             }
         );
         wrappedRecovery = {
-            kdf: "PBKDF2-SHA-256",
-            iterations: pbkdf2Iterations,
-            salt: bytesToBase64(salt),
+            kdf,
+            iterations: validIterations,
+            salt: saltB64,
             iv: bytesToBase64(recIv),
             ciphertext: bytesToBase64(new Uint8Array(recWrappedBuf))
         };
+        recoveryKdfParams = { kdf, iterations: validIterations, salt: saltB64 };
     }
 
-    return { wrappedDevice, wrappedRecovery };
+    return { wrappedDevice, wrappedRecovery, recoveryKdfParams };
 }
 
 /**
  * Unwrap a file's DEK using either the local Device Key or an offline Recovery Key.
- * Throws MissingDeviceKeyError if device key is absent and no recovery key is supplied.
+ * Validates KDF parameters and wrapper lengths BEFORE invoking PBKDF2 or Web Crypto.
  */
 export async function unwrapDek({ fileId, wrappedDevice, wrappedRecovery = null, recoveryKey = null }) {
     if (recoveryKey && recoveryKey.trim()) {
-        if (!wrappedRecovery) {
+        if (!wrappedRecovery || typeof wrappedRecovery !== "object") {
             throw new AuthenticationError("This encrypted container does not include a recovery-key wrapper");
         }
+        if (wrappedRecovery.kdf !== "PBKDF2-SHA-256") {
+            throw new ValidationError(`Unsupported recovery KDF "${wrappedRecovery.kdf}"`);
+        }
+        const validIterations = validatePbkdf2Iterations(wrappedRecovery.iterations);
+        const salt = strictBase64ToBytes(wrappedRecovery.salt, "recovery salt", { minLength: 16, maxLength: 64 });
+        const recIv = strictBase64ToBytes(wrappedRecovery.iv, "recovery iv", { exactLength: 12 });
+        const cipher = strictBase64ToBytes(wrappedRecovery.ciphertext, "recovery wrapped DEK", { minLength: 32, maxLength: 128 });
+
         try {
-            const salt = base64ToBytes(wrappedRecovery.salt);
-            const recIv = base64ToBytes(wrappedRecovery.iv);
-            const cipher = base64ToBytes(wrappedRecovery.ciphertext);
-            const recKek = await deriveRecoveryKek(
-                recoveryKey,
-                salt,
-                wrappedRecovery.iterations || PBKDF2_ITERATIONS
-            );
+            const recKek = await deriveRecoveryKek(recoveryKey, salt, validIterations);
             return await crypto.subtle.unwrapKey(
                 "raw",
                 cipher,
@@ -259,7 +306,7 @@ export async function unwrapDek({ fileId, wrappedDevice, wrappedRecovery = null,
                 {
                     name: "AES-GCM",
                     iv: recIv,
-                    additionalData: buildWrapAad(fileId, "recovery"),
+                    additionalData: buildRecoveryWrapAad(fileId, wrappedRecovery.kdf, validIterations, wrappedRecovery.salt),
                     tagLength: 128
                 },
                 { name: "AES-GCM", length: 256 },
@@ -272,20 +319,23 @@ export async function unwrapDek({ fileId, wrappedDevice, wrappedRecovery = null,
         }
     }
 
-    if (!wrappedDevice?.deviceKeyId) {
+    if (!wrappedDevice || typeof wrappedDevice !== "object" || typeof wrappedDevice.deviceKeyId !== "string" || !wrappedDevice.deviceKeyId) {
         throw new MissingDeviceKeyError("unknown");
     }
+
+    const devIv = strictBase64ToBytes(wrappedDevice.iv, "device wrap iv", { exactLength: 12 });
+    const devCipher = strictBase64ToBytes(wrappedDevice.ciphertext, "device wrapped DEK", { minLength: 32, maxLength: 128 });
 
     const devRecord = await requireDeviceKeyById(wrappedDevice.deviceKeyId);
     try {
         return await crypto.subtle.unwrapKey(
             "raw",
-            base64ToBytes(wrappedDevice.ciphertext),
+            devCipher,
             devRecord.key,
             {
                 name: "AES-GCM",
-                iv: base64ToBytes(wrappedDevice.iv),
-                additionalData: buildWrapAad(fileId, `device:${wrappedDevice.deviceKeyId}`),
+                iv: devIv,
+                additionalData: buildDeviceWrapAad(fileId, wrappedDevice.deviceKeyId),
                 tagLength: 128
             },
             { name: "AES-GCM", length: 256 },
@@ -309,7 +359,7 @@ export async function rewrapDeviceKeyForDek({ dek, fileId, newDeviceKeyRecord })
         {
             name: "AES-GCM",
             iv: devIv,
-            additionalData: buildWrapAad(fileId, `device:${newDeviceKeyRecord.id}`),
+            additionalData: buildDeviceWrapAad(fileId, newDeviceKeyRecord.id),
             tagLength: 128
         }
     );

@@ -1,13 +1,100 @@
 param(
     [int]$Port = 4173,
     [string]$HostAddress = "127.0.0.1",
-    [string]$Root = $PSScriptRoot
+    [string]$Root = $PSScriptRoot,
+    [switch]$NoListen
 )
 
 $ErrorActionPreference = "Stop"
 
-$RootPath = [System.IO.Path]::GetFullPath($Root)
+$RootPath = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+if (-not $RootPath.EndsWith(':')) {
+    $RootWithSep = $RootPath + [System.IO.Path]::DirectorySeparatorChar
+} else {
+    $RootWithSep = $RootPath + [System.IO.Path]::DirectorySeparatorChar
+}
+
+function Test-HasReparsePointInsideRoot {
+    param(
+        [string]$CandidatePath,
+        [string]$RootClean
+    )
+    $Probe = $CandidatePath
+    while (-not [string]::IsNullOrEmpty($Probe) -and $Probe.Length -gt $RootClean.Length) {
+        if ([System.IO.File]::Exists($Probe) -or [System.IO.Directory]::Exists($Probe)) {
+            $Attrs = [System.IO.File]::GetAttributes($Probe)
+            if (($Attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return $true
+            }
+        }
+        $Parent = [System.IO.Path]::GetDirectoryName($Probe)
+        if ($Parent -eq $Probe) { break }
+        $Probe = $Parent
+    }
+    return $false
+}
+
+function Resolve-SafeFilelabPath {
+    param(
+        [string]$RawRequestPath,
+        [string]$RootClean = $RootPath
+    )
+
+    if ([string]::IsNullOrEmpty($RawRequestPath)) {
+        return $null
+    }
+
+    $CleanRoot = [System.IO.Path]::GetFullPath($RootClean).TrimEnd('\', '/')
+    $CleanRootSep = $CleanRoot + [System.IO.Path]::DirectorySeparatorChar
+
+    $PathOnly = ($RawRequestPath -split '\?', 2)[0]
+    $Decoded = [System.Uri]::UnescapeDataString($PathOnly)
+
+    # Reject null bytes, control chars, colons (drive letters / NTFS ADS), and UNC prefixes
+    if ($Decoded.IndexOf([char]0) -ge 0 -or $Decoded -match '[\x00-\x1f:]') {
+        return $null
+    }
+
+    $Relative = ($Decoded -replace '/', '\').TrimStart('\')
+    if ([string]::IsNullOrWhiteSpace($Relative)) {
+        $Relative = "index.html"
+    }
+
+    try {
+        $Candidate = [System.IO.Path]::GetFullPath((Join-Path $CleanRoot $Relative))
+    } catch {
+        return $null
+    }
+
+    $IsRoot = $Candidate.Equals($CleanRoot, [System.StringComparison]::OrdinalIgnoreCase)
+    $IsInside = $Candidate.StartsWith($CleanRootSep, [System.StringComparison]::OrdinalIgnoreCase)
+    if (-not ($IsRoot -or $IsInside)) {
+        return $null
+    }
+
+    if ((Test-Path -LiteralPath $Candidate -PathType Container)) {
+        $Candidate = Join-Path $Candidate "index.html"
+        if (-not $Candidate.StartsWith($CleanRootSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $null
+        }
+    }
+
+    if (Test-HasReparsePointInsideRoot -CandidatePath $Candidate -RootClean $CleanRoot) {
+        return $null
+    }
+
+    return $Candidate
+}
+
+if ($NoListen) {
+    return
+}
+
 $Prefix = "http://${HostAddress}:${Port}/"
+
+if ($HostAddress -notin @("127.0.0.1", "localhost", "::1")) {
+    Write-Warning "Binding FILELAB dev server to non-loopback address '$HostAddress'. Ensure this interface is trusted."
+}
 
 $MimeTypes = @{
     ".html"        = "text/html; charset=utf-8"
@@ -49,17 +136,10 @@ try {
         $Response = $Context.Response
 
         try {
-            $RawPath = $Request.Url.AbsolutePath
-            $DecodedPath = [System.Uri]::UnescapeDataString($RawPath)
-            $RelativePath = $DecodedPath.TrimStart('/')
-            if ([string]::IsNullOrWhiteSpace($RelativePath)) {
-                $RelativePath = "index.html"
-            }
+            $CandidateFromRaw = Resolve-SafeFilelabPath -RawRequestPath $Request.RawUrl -RootClean $RootPath
+            $CandidateFromAbs = Resolve-SafeFilelabPath -RawRequestPath $Request.Url.AbsolutePath -RootClean $RootPath
 
-            $NormalizedRelative = $RelativePath -replace '/', '\'
-            $CandidatePath = [System.IO.Path]::GetFullPath((Join-Path $RootPath $NormalizedRelative))
-
-            if (-not $CandidatePath.StartsWith($RootPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if (-not $CandidateFromRaw -or -not $CandidateFromAbs -or -not $CandidateFromRaw.Equals($CandidateFromAbs, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $Response.StatusCode = 403
                 $Bytes = [System.Text.Encoding]::UTF8.GetBytes("403 Forbidden")
                 $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
@@ -67,13 +147,11 @@ try {
                 continue
             }
 
-            if ((Test-Path $CandidatePath -PathType Container)) {
-                $CandidatePath = Join-Path $CandidatePath "index.html"
-            }
+            $CandidatePath = $CandidateFromAbs
 
-            if (-not (Test-Path $CandidatePath -PathType Leaf)) {
+            if (-not (Test-Path -LiteralPath $CandidatePath -PathType Leaf)) {
                 $Response.StatusCode = 404
-                $Bytes = [System.Text.Encoding]::UTF8.GetBytes("404 Not Found: $DecodedPath")
+                $Bytes = [System.Text.Encoding]::UTF8.GetBytes("404 Not Found")
                 $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
                 $Response.Close()
                 continue

@@ -1,7 +1,7 @@
 /**
  * Phase 3 Release-Blocking Compression Roundtrip Tests
  */
-import { assert, assertBytesEqual, assertEquals } from "../runner.js";
+import { assert, assertBytesEqual, assertEquals, assertRejects } from "../runner.js";
 import { compressionRegistry, compressWithStats, batchCompress } from "../../src/engines/compression/compression-registry.js";
 import { sha256Hex } from "../../src/engines/integrity/sha256.js";
 
@@ -52,5 +52,16 @@ export function registerCompressionTests(suite) {
         ], "zip", { includeDirectories: true, includeManifest: true, verifyBeforeExport: true });
         assertEquals(batch.mode, "archive");
         assert(batch.verifiedRoundtrip, "Batch ZIP verification failed");
+    });
+
+    suite.test("Phase 3 / Decompression Limits", "Decompression bomb guardrails reject GZIP and ZIP payloads exceeding maxOutputBytes", async () => {
+        const bombData = new Uint8Array(64 * 1024); // 64 KiB highly compressible zeros
+        const gzip = compressionRegistry.get("gzip");
+        const gzBytes = await gzip.compress(bombData, { level: 9 });
+        await assertRejects(() => gzip.decompress(gzBytes, { maxOutputBytes: 4096 }), "VALIDATION_ERROR", "GZIP bomb should abort");
+
+        const zip = compressionRegistry.get("zip");
+        const zipBytes = await zip.compress([{ path: "zeros.bin", data: bombData }], { level: 9 });
+        await assertRejects(() => zip.decompress(zipBytes, { maxOutputBytes: 4096 }), "VALIDATION_ERROR", "ZIP bomb should reject before allocation");
     });
 }

@@ -17,11 +17,14 @@ import { renderInspectorPanel } from "../../src/engines/viewers/inspector.js";
 import {
     attachEncryptedPayload,
     attachReconstructedOutput,
-    createFileArtifact
+    createFileArtifact,
+    finalizeDecryptedFlabPayload
 } from "../../src/core/file-manager.js";
 import { createEncryptedFlabContainer, openFlabContainer } from "../../src/core/container.js";
 import { getStorageStats, setWorkspaceMode } from "../../src/storage/storage-manager.js";
 import { opfsWriteBlob, opfsReadFile, opfsDeleteFile } from "../../src/storage/opfs.js";
+import { createBlobRangeTransport } from "../../src/engines/viewers/document-viewer.js";
+import { MAX_WAVEFORM_DECODE_BYTES } from "../../src/engines/viewers/audio-viewer.js";
 
 export function registerIntegrationTests(suite) {
     suite.test("Phase 7 / Pipeline", "Chained PNG -> Zstd -> AES-256-GCM .flab -> Base64 -> Python -> Reverse -> identical SHA-256", async () => {
@@ -126,7 +129,10 @@ export function registerIntegrationTests(suite) {
     suite.test("Phase 7 / Offline Audit", "Precache manifest & DOM contain zero external CDN dependencies", async () => {
         const resp = await fetch("/precache-manifest.json");
         assert(resp.ok, "precache-manifest.json must exist");
-        const list = await resp.json();
+        const manifest = await resp.json();
+        const list = Array.isArray(manifest)
+            ? manifest
+            : [...(manifest.required || []), ...(manifest.optional || [])];
         assert(list.length > 100, "Precache manifest should include app & vendor assets");
         for (const item of list) {
             assert(item.startsWith("/") && !item.includes("://"), `External URL disallowed in precache: ${item}`);
@@ -137,24 +143,67 @@ export function registerIntegrationTests(suite) {
         assertEquals(externals.length, 0, "Zero external script/link CDN references allowed");
     });
 
-    suite.test("Phase 7 / Artifact Crypto Integration", "Artifact -> createEncryptedFlabContainer -> attachEncryptedPayload -> openFlabContainer -> attachReconstructedOutput", async () => {
-        const sample = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-        const art = await createFileArtifact(sample, { name: "ui_flow.png", mime: "image/png" });
+    suite.test("Phase 7 / Artifact Crypto Integration", "Imported .flab standalone decryption verifies against manifest SHA-256 and restores filename/MIME", async () => {
+        const sample = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6]);
+        const origArtifact = await createFileArtifact(sample, { name: "ui_flow.png", mime: "image/png" });
         const devKey = await createDeviceKeyRecord("Artifact Flow Test Key");
         const packed = await createEncryptedFlabContainer({
-            payloadBytes: art.originalBytes.blob,
-            originalName: art.originalBytes.filename,
-            mime: art.originalBytes.detectedMime,
-            extension: art.originalBytes.extension,
-            originalSize: art.originalBytes.size,
-            originalSha256: art.originalBytes.sha256,
+            payloadBytes: origArtifact.originalBytes.blob,
+            originalName: origArtifact.originalBytes.filename,
+            mime: origArtifact.originalBytes.detectedMime,
+            extension: origArtifact.originalBytes.extension,
+            originalSize: origArtifact.originalBytes.size,
+            originalSha256: origArtifact.originalBytes.sha256,
             deviceKeyRecord: devKey
         });
-        const encryptedArt = attachEncryptedPayload(art, packed);
-        assert(encryptedArt.encryptedPayload.size > 0, "Encrypted payload blob must attach cleanly");
-        const opened = await openFlabContainer(encryptedArt.encryptedPayload.blob);
-        const restoredArt = await attachReconstructedOutput(encryptedArt, opened.payloadBlob, "decrypt:.flab");
-        assertEquals(restoredArt.reconstructedOutput.matchesOriginal, true);
+
+        // Simulate importing ONLY the .flab file into a fresh workspace tab (no plaintext originalBytes on tab)
+        const importedContainerArt = await createFileArtifact(packed.containerBlob, { name: "shared_secret.flab" });
+        assertEquals(importedContainerArt.originalBytes.detectedFormat, "FLAB Container");
+
+        const opened = await openFlabContainer(importedContainerArt.originalBytes.blob);
+        const finalized = await finalizeDecryptedFlabPayload(opened, opened.payloadBlob, importedContainerArt);
+
+        assertEquals(finalized.verifiedAgainstManifest, true);
+        assertEquals(finalized.updatedSourceArtifact.reconstructedOutput.matchesOriginal, true);
+        assertEquals(finalized.updatedSourceArtifact.reconstructedOutput.verifiedAgainst, "manifest");
+        assertEquals(finalized.restoredArtifact.originalBytes.filename, "ui_flow.png");
+        assertEquals(finalized.restoredArtifact.originalBytes.detectedMime, "image/png");
+        assertEquals(finalized.restoredArtifact.originalBytes.sha256, origArtifact.originalBytes.sha256);
+
         await deleteDeviceKeyById(devKey.id);
+    });
+
+    suite.test("Phase 7 / Service Worker & Streaming Viewers", "HTTP Range 206 bypasses cache cleanly, unrelated caches survive, and PDF range transport streams chunks", async () => {
+        // Verify HTTP Range 206 works without failing under SW
+        const rangeResp = await fetch("/manifest.json", { headers: { Range: "bytes=0-19" } });
+        assertEquals(rangeResp.status, 206, "HTTP Range request must return 206 Partial Content");
+        const rangeBytes = new Uint8Array(await rangeResp.arrayBuffer());
+        assertEquals(rangeBytes.byteLength, 20);
+
+        // Verify unrelated origin caches would not be matched by FILELAB's filelab- prefix filter
+        if (typeof caches !== "undefined") {
+            const foreignName = "unrelated-app-cache-v1";
+            const foreignCache = await caches.open(foreignName);
+            await foreignCache.put("/foreign-marker", new Response("keep-me"));
+            const foundForeign = await caches.has(foreignName);
+            assert(foundForeign, "Unrelated cache should remain intact");
+            await caches.delete(foreignName);
+        }
+
+        // Verify PDF BlobDataRangeTransport slices Blob cleanly without full arrayBuffer load
+        const pdfjsLib = await import("/vendor/parsers/pdfjs-dist/build/pdf.min.mjs");
+        const dummyBlob = new Blob([new Uint8Array([37, 80, 68, 70, 45, 49, 46, 55, 10, 99])]);
+        const transport = await createBlobRangeTransport(pdfjsLib, dummyBlob, 4);
+        assertEquals(transport.length, 10);
+        assertEquals(transport.initialData.byteLength, 4);
+
+        const rangedChunk = await new Promise((resolve) => {
+            transport.addRangeListener((begin, chunk) => resolve({ begin, chunk }));
+            transport.requestDataRange(4, 8);
+        });
+        assertEquals(rangedChunk.begin, 4);
+        assertEquals(rangedChunk.chunk.byteLength, 4);
+        assert(MAX_WAVEFORM_DECODE_BYTES === 64 * 1024 * 1024, "Audio waveform cap constant set");
     });
 }

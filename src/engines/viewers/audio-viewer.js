@@ -3,6 +3,8 @@
  * Provides playback, decoded waveform rendering, and real-time FFT spectrum analyzer.
  */
 
+export const MAX_WAVEFORM_DECODE_BYTES = 64 * 1024 * 1024; // 64 MiB guard against full-file PCM decode OOM
+
 export function renderAudioViewer(container, blob) {
     const objectUrl = URL.createObjectURL(blob);
     let audioCtx = null;
@@ -11,7 +13,7 @@ export function renderAudioViewer(container, blob) {
 
     container.innerHTML = `
         <div class="viewer-toolbar">
-            <span class="viewer-meta" data-role="meta">Decoding audio waveform...</span>
+            <span class="viewer-meta" data-role="meta">Loading audio...</span>
         </div>
         <div class="audio-stage">
             <audio controls preload="metadata" class="audio-player" src="${objectUrl}"></audio>
@@ -33,44 +35,55 @@ export function renderAudioViewer(container, blob) {
     const fftCanvas = container.querySelector('[data-role="fft"]');
     const metaEl = container.querySelector('[data-role="meta"]');
 
-    // Render static waveform via Web Audio API
-    (async () => {
-        try {
-            const Ctx = window.AudioContext || window.webkitAudioContext;
-            if (!Ctx) return;
-            const decodeCtx = new Ctx();
-            const buf = await blob.arrayBuffer();
-            const decoded = await decodeCtx.decodeAudioData(buf);
-            if (destroyed) {
-                decodeCtx.close();
-                return;
-            }
-            metaEl.textContent = `Duration: ${decoded.duration.toFixed(2)}s | ${decoded.sampleRate} Hz | ${decoded.numberOfChannels} ch`;
-
-            const wCtx = waveCanvas.getContext("2d");
-            const data = decoded.getChannelData(0);
-            const step = Math.max(1, Math.floor(data.length / waveCanvas.width));
-            const mid = waveCanvas.height / 2;
-            wCtx.clearRect(0, 0, waveCanvas.width, waveCanvas.height);
-            wCtx.fillStyle = "#58a6ff";
-            for (let x = 0; x < waveCanvas.width; x++) {
-                let min = 1;
-                let max = -1;
-                const start = x * step;
-                for (let j = 0; j < step && start + j < data.length; j++) {
-                    const v = data[start + j];
-                    if (v < min) min = v;
-                    if (v > max) max = v;
-                }
-                const top = (1 + min) * mid;
-                const height = Math.max(1, (max - min) * mid);
-                wCtx.fillRect(x, top, 1, height);
-            }
-            decodeCtx.close();
-        } catch {
-            metaEl.textContent = "Waveform decode unavailable for this audio stream.";
+    audio.addEventListener("loadedmetadata", () => {
+        if (blob.size > MAX_WAVEFORM_DECODE_BYTES && Number.isFinite(audio.duration)) {
+            metaEl.textContent = `Duration: ${audio.duration.toFixed(2)}s | Streaming mode (>64 MiB; static full-file PCM waveform skipped)`;
         }
-    })();
+    });
+
+    // Render static waveform via Web Audio API only when within safe memory bound
+    if (blob.size > MAX_WAVEFORM_DECODE_BYTES) {
+        metaEl.textContent = "Streaming audio mode (>64 MiB; full-file waveform decode skipped to bound memory)";
+    } else {
+        metaEl.textContent = "Decoding audio waveform...";
+        (async () => {
+            try {
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                if (!Ctx) return;
+                const decodeCtx = new Ctx();
+                const buf = await blob.arrayBuffer();
+                const decoded = await decodeCtx.decodeAudioData(buf);
+                if (destroyed) {
+                    decodeCtx.close();
+                    return;
+                }
+                metaEl.textContent = `Duration: ${decoded.duration.toFixed(2)}s | ${decoded.sampleRate} Hz | ${decoded.numberOfChannels} ch`;
+
+                const wCtx = waveCanvas.getContext("2d");
+                const data = decoded.getChannelData(0);
+                const step = Math.max(1, Math.floor(data.length / waveCanvas.width));
+                const mid = waveCanvas.height / 2;
+                wCtx.clearRect(0, 0, waveCanvas.width, waveCanvas.height);
+                wCtx.fillStyle = "#58a6ff";
+                for (let x = 0; x < waveCanvas.width; x++) {
+                    let min = 1;
+                    let max = -1;
+                    const start = x * step;
+                    for (let j = 0; j < step && start + j < data.length; j++) {
+                        const v = data[start + j];
+                        if (v < min) min = v;
+                        if (v > max) max = v;
+                    }
+                    const top = (1 + min) * mid;
+                    const height = Math.max(1, (max - min) * mid);
+                    wCtx.fillRect(x, top, 1, height);
+                }
+                decodeCtx.close();
+            } catch {
+                metaEl.textContent = "Waveform decode unavailable for this audio stream.";
+            }
+        })();
+    }
 
     waveCanvas.addEventListener("click", (ev) => {
         if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;

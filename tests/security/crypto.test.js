@@ -4,16 +4,20 @@
 import { assert, assertBytesEqual, assertEquals, assertRejects } from "../runner.js";
 import {
     createDeviceKeyRecord,
+    DEFAULT_PBKDF2_ITERATIONS,
     deleteDeviceKeyById,
     generateRecoveryKey,
-    probeWebAuthnSupport
+    probeWebAuthnSupport,
+    validatePbkdf2Iterations
 } from "../../src/engines/crypto/key-manager.js";
 import {
     createEncryptedFlabContainer,
+    FLAB_FLAGS,
     inspectFlabContainer,
     openFlabContainer,
     rotateContainerDeviceKey
 } from "../../src/core/container.js";
+import { MIN_CHUNK_SIZE } from "../../src/engines/crypto/aes-gcm.js";
 import { sha256Hex } from "../../src/engines/integrity/sha256.js";
 
 export function registerCryptoTests(suite) {
@@ -158,5 +162,121 @@ export function registerCryptoTests(suite) {
 
         const probe = await probeWebAuthnSupport();
         assertEquals(typeof probe.available, "boolean");
+    });
+
+    suite.test("Phase 4 / Security", "PBKDF2 iteration bounds reject extreme/invalid values & default 600k iterations works", async () => {
+        await assertRejects(() => Promise.resolve().then(() => validatePbkdf2Iterations(9999)), "VALIDATION_ERROR");
+        await assertRejects(() => Promise.resolve().then(() => validatePbkdf2Iterations(2_000_001)), "VALIDATION_ERROR");
+        await assertRejects(() => Promise.resolve().then(() => validatePbkdf2Iterations(NaN)), "VALIDATION_ERROR");
+        await assertRejects(() => Promise.resolve().then(() => validatePbkdf2Iterations(10000.5)), "VALIDATION_ERROR");
+
+        // Full default PBKDF2-SHA-256 (600,000 iterations) roundtrip verification
+        const payload = new TextEncoder().encode("Default 600k PBKDF2 check");
+        const devKey = await createDeviceKeyRecord("Default PBKDF2 Key");
+        const { recoveryKey } = generateRecoveryKey();
+        const packed = await createEncryptedFlabContainer({
+            payloadBytes: payload,
+            originalName: "pbkdf2_default.txt",
+            originalSha256: await sha256Hex(payload),
+            recoveryKey,
+            deviceKeyRecord: devKey
+        });
+        const info = await inspectFlabContainer(packed.containerBlob);
+        assertEquals(info.outerHeader.wrappedDekRecovery.iterations, DEFAULT_PBKDF2_ITERATIONS);
+        await deleteDeviceKeyById(devKey.id);
+
+        const opened = await openFlabContainer(packed.containerBlob, { recoveryKey });
+        assertBytesEqual(new Uint8Array(await opened.payloadBlob.arrayBuffer()), payload);
+    });
+
+    suite.test("Phase 4 / Security", "Adversarial .flab parsing rejects unknown flags, fake chunkCount, truncated/reordered frames, and KDF tampering", async () => {
+        // Multi-chunk streaming payload (160 KiB across 3 frames using 64 KiB chunks)
+        const multiSize = 160 * 1024 + 17;
+        const multi = new Uint8Array(multiSize);
+        for (let i = 0; i < multi.length; i++) multi[i] = (i * 41 + 3) & 0xff;
+        const multiHash = await sha256Hex(multi);
+
+        const devKey = await createDeviceKeyRecord("Adversarial Key");
+        const { recoveryKey } = generateRecoveryKey();
+        const packed = await createEncryptedFlabContainer({
+            payloadBytes: multi,
+            originalName: "multi.bin",
+            originalSha256: multiHash,
+            recoveryKey,
+            deviceKeyRecord: devKey,
+            pbkdf2Iterations: 15000,
+            chunkSize: MIN_CHUNK_SIZE
+        });
+
+        const openedMulti = await openFlabContainer(packed.containerBlob);
+        assertEquals(openedMulti.outerHeader.chunkCount, 3);
+        assertEquals(await sha256Hex(openedMulti.payloadBlob), multiHash, "Multi-chunk OPFS stream roundtrip mismatch");
+
+        const raw = new Uint8Array(await packed.containerBlob.arrayBuffer());
+        const dv = new DataView(raw.buffer);
+        const outerLen = dv.getUint32(7, false);
+        const outerObj = JSON.parse(new TextDecoder().decode(raw.subarray(11, 11 + outerLen)));
+        const metaLen = dv.getUint32(11 + outerLen, false);
+        const payloadOffset = 11 + outerLen + 4 + metaLen;
+
+        // 1. Unknown flag bits rejected before decryption
+        const badFlags = raw.slice();
+        badFlags[6] |= 0x80;
+        await assertRejects(() => openFlabContainer(badFlags), "FORMAT_MISMATCH", "Unknown flags must reject");
+
+        // 2. Truncated frame rejected
+        const truncated = raw.slice(0, raw.length - 10);
+        await assertRejects(() => openFlabContainer(truncated), "AUTHENTICATION_FAILED", "Truncated frame must fail");
+
+        // 3. Tampered outer chunkSize rejected (authenticated via metaAad)
+        const alteredChunk = outerObj;
+        const badHeaderObj = { ...alteredChunk, chunkSize: MIN_CHUNK_SIZE * 2 };
+        const badHeaderBytes = new TextEncoder().encode(JSON.stringify(badHeaderObj));
+        const forgedHdr = new Uint8Array(11 + badHeaderBytes.length + 4 + metaLen + (raw.length - payloadOffset));
+        forgedHdr.set(raw.subarray(0, 11), 0);
+        new DataView(forgedHdr.buffer).setUint32(7, badHeaderBytes.length, false);
+        forgedHdr.set(badHeaderBytes, 11);
+        forgedHdr.set(raw.subarray(11 + outerLen), 11 + badHeaderBytes.length);
+        await assertRejects(() => openFlabContainer(forgedHdr), "AUTHENTICATION_FAILED", "Altered outer chunkSize must fail meta AAD");
+
+        // 4. Impossible declared chunkCount (memory DoS protection) rejected cleanly
+        const hugeChunkHeader = new TextEncoder().encode(JSON.stringify({ ...outerObj, chunkCount: 99_999 }));
+        const forgedCount = new Uint8Array(11 + hugeChunkHeader.length + 4 + metaLen + (raw.length - payloadOffset));
+        forgedCount.set(raw.subarray(0, 11), 0);
+        new DataView(forgedCount.buffer).setUint32(7, hugeChunkHeader.length, false);
+        forgedCount.set(hugeChunkHeader, 11);
+        forgedCount.set(raw.subarray(11 + outerLen), 11 + hugeChunkHeader.length);
+        await assertRejects(() => openFlabContainer(forgedCount), "FORMAT_MISMATCH", "Impossible chunkCount must reject");
+
+        // 5. Reordered frames (swap frame 0 and frame 1) must fail GCM chunk index AAD check
+        const f0Len = new DataView(raw.buffer, payloadOffset + 12, 4).getUint32(0, false);
+        const f0End = payloadOffset + 16 + f0Len;
+        const f1Len = new DataView(raw.buffer, f0End + 12, 4).getUint32(0, false);
+        const f1End = f0End + 16 + f1Len;
+        const reordered = raw.slice();
+        const frame0 = raw.subarray(payloadOffset, f0End);
+        const frame1 = raw.subarray(f0End, f1End);
+        reordered.set(frame1, payloadOffset);
+        reordered.set(frame0, payloadOffset + frame1.length);
+        await assertRejects(() => openFlabContainer(reordered), "AUTHENTICATION_FAILED", "Reordered frames must fail");
+
+        // 6. Tampered PBKDF2 iteration count in outer header must fail recovery wrap AAD
+        const badIterObj = {
+            ...outerObj,
+            wrappedDekRecovery: { ...outerObj.wrappedDekRecovery, iterations: 20_000 }
+        };
+        const badIterBytes = new TextEncoder().encode(JSON.stringify(badIterObj));
+        const forgedIter = new Uint8Array(11 + badIterBytes.length + 4 + metaLen + (raw.length - payloadOffset));
+        forgedIter.set(raw.subarray(0, 11), 0);
+        new DataView(forgedIter.buffer).setUint32(7, badIterBytes.length, false);
+        forgedIter.set(badIterBytes, 11);
+        forgedIter.set(raw.subarray(11 + outerLen), 11 + badIterBytes.length);
+        await assertRejects(
+            () => openFlabContainer(forgedIter, { recoveryKey }),
+            "AUTHENTICATION_FAILED",
+            "Tampered PBKDF2 iterations must fail recovery wrap AAD"
+        );
+
+        await deleteDeviceKeyById(devKey.id);
     });
 }

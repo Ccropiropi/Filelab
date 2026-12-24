@@ -1,17 +1,22 @@
 /**
  * FILELAB AES-256-GCM Authenticated Encryption Engine
- * Enforces unique CSPRNG 96-bit nonces per operation & per chunk, with strict AAD binding.
+ * Supports true incremental OPFS streaming encryption and decryption so only
+ * one chunk buffer (~4 MiB) resides on the JS heap at a time.
  */
-import { AuthenticationError, toUint8Array } from "../../core/validation.js";
+import { AuthenticationError, toBlob, ValidationError } from "../../core/validation.js";
+import { opfsCreateTempStream } from "../../storage/opfs.js";
 
-const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks
+export const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks
+export const MIN_CHUNK_SIZE = 64 * 1024;
+export const MAX_CHUNK_SIZE = 16 * 1024 * 1024;
+const GCM_TAG_BYTES = 16;
 
 export function buildChunkAad(fileId, chunkIndex, isFinal) {
     return new TextEncoder().encode(`FLAB-DATA-v1|${fileId}|${chunkIndex}|${isFinal ? 1 : 0}`);
 }
 
-export function buildMetaAad(fileId) {
-    return new TextEncoder().encode(`FLAB-META-v1|${fileId}`);
+export function buildMetaAad(fileId, { algorithm = "AES-256-GCM", chunkSize = DEFAULT_CHUNK_SIZE, chunkCount = 1 } = {}) {
+    return new TextEncoder().encode(`FLAB-META-v1|${fileId}|${algorithm}|${chunkSize}|${chunkCount}`);
 }
 
 export async function encryptAesGcmBytes(plaintextBytes, dek, aadBytes) {
@@ -53,23 +58,25 @@ export async function decryptAesGcmBytes(ciphertextBytes, iv, dek, aadBytes, con
 }
 
 /**
- * Encrypt arbitrary Blob or Uint8Array into framed AES-256-GCM chunks:
- * Each frame: [nonce (12 bytes)][cipherLen (uint32 BE)][ciphertext+tag (cipherLen bytes)]
+ * Incrementally read one chunk from Blob/Uint8Array, encrypt with AES-256-GCM,
+ * and write framed output directly into an OPFS (or fallback) stream sink.
  */
-export async function encryptPayloadFramed(input, dek, fileId, chunkSize = DEFAULT_CHUNK_SIZE) {
-    const blob = input instanceof Blob ? input : new Blob([await toUint8Array(input)]);
+export async function streamEncryptPayloadToSink(input, dek, fileId, sink, chunkSize = DEFAULT_CHUNK_SIZE) {
+    if (!Number.isInteger(chunkSize) || chunkSize < MIN_CHUNK_SIZE || chunkSize > MAX_CHUNK_SIZE) {
+        throw new ValidationError(`Invalid chunkSize ${chunkSize}`);
+    }
+    const blob = toBlob(input);
     const total = blob.size;
-    const frames = [];
     let chunkCount = 0;
 
     if (total === 0) {
         const aad = buildChunkAad(fileId, 0, true);
         const { iv, ciphertext } = await encryptAesGcmBytes(new Uint8Array(0), dek, aad);
-        const frame = new Uint8Array(12 + 4 + ciphertext.byteLength);
+        const frame = new Uint8Array(16 + ciphertext.byteLength);
         frame.set(iv, 0);
         new DataView(frame.buffer).setUint32(12, ciphertext.byteLength, false);
         frame.set(ciphertext, 16);
-        frames.push(frame);
+        await sink.write(frame);
         chunkCount = 1;
     } else {
         for (let offset = 0; offset < total; offset += chunkSize) {
@@ -78,52 +85,82 @@ export async function encryptPayloadFramed(input, dek, fileId, chunkSize = DEFAU
             const plainChunk = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
             const aad = buildChunkAad(fileId, chunkCount, isFinal);
             const { iv, ciphertext } = await encryptAesGcmBytes(plainChunk, dek, aad);
-            const frame = new Uint8Array(12 + 4 + ciphertext.byteLength);
+            const frame = new Uint8Array(16 + ciphertext.byteLength);
             frame.set(iv, 0);
             new DataView(frame.buffer).setUint32(12, ciphertext.byteLength, false);
             frame.set(ciphertext, 16);
-            frames.push(frame);
+            await sink.write(frame);
             chunkCount++;
         }
     }
 
-    return { frames, chunkCount, chunkSize };
+    return { chunkCount, chunkSize };
 }
 
 /**
- * Decrypt framed AES-256-GCM payload section, verifying chunk count, order, and finality.
+ * Incrementally decrypt framed AES-256-GCM payload directly from a container Blob slice
+ * into a temporary OPFS stream, exposing the file ONLY after every chunk & finality check passes.
  */
-export async function decryptPayloadFramed(payloadBytes, dek, fileId, expectedChunkCount) {
-    const dv = new DataView(payloadBytes.buffer, payloadBytes.byteOffset, payloadBytes.byteLength);
-    let pos = 0;
-    const plainParts = [];
+export async function streamDecryptPayloadFromBlob(
+    containerInput,
+    payloadOffset,
+    dek,
+    fileId,
+    expectedChunkCount,
+    chunkSize = DEFAULT_CHUNK_SIZE
+) {
+    const containerBlob = toBlob(containerInput);
+    const containerSize = containerBlob.size;
+
+    if (payloadOffset >= containerSize) {
+        throw new AuthenticationError("Encrypted container payload section is empty");
+    }
+
+    const sink = await opfsCreateTempStream("flab_dec", "temp");
+    let pos = payloadOffset;
     let chunkIndex = 0;
+    const maxFrameCipherLen = chunkSize + GCM_TAG_BYTES;
 
-    while (pos < payloadBytes.byteLength) {
-        if (pos + 16 > payloadBytes.byteLength) {
-            throw new AuthenticationError("Truncated encrypted payload frame header");
+    try {
+        while (pos < containerSize) {
+            if (pos + 16 > containerSize) {
+                throw new AuthenticationError("Truncated encrypted payload frame header");
+            }
+            const hdrBuf = await containerBlob.slice(pos, pos + 16).arrayBuffer();
+            const hdrBytes = new Uint8Array(hdrBuf);
+            const iv = hdrBytes.subarray(0, 12);
+            const cipherLen = new DataView(hdrBuf).getUint32(12, false);
+            pos += 16;
+
+            if (cipherLen < GCM_TAG_BYTES || cipherLen > maxFrameCipherLen) {
+                throw new AuthenticationError(
+                    `Invalid encrypted frame size ${cipherLen} (expected ${GCM_TAG_BYTES}..${maxFrameCipherLen})`
+                );
+            }
+            if (pos + cipherLen > containerSize) {
+                throw new AuthenticationError("Truncated encrypted payload frame ciphertext");
+            }
+
+            const cipherBuf = await containerBlob.slice(pos, pos + cipherLen).arrayBuffer();
+            pos += cipherLen;
+
+            const isFinal = pos === containerSize;
+            const aad = buildChunkAad(fileId, chunkIndex, isFinal);
+            const plain = await decryptAesGcmBytes(new Uint8Array(cipherBuf), iv, dek, aad, `chunk #${chunkIndex}`);
+            await sink.write(plain);
+            chunkIndex++;
         }
-        const iv = payloadBytes.subarray(pos, pos + 12);
-        const cipherLen = dv.getUint32(pos + 12, false);
-        pos += 16;
-        if (pos + cipherLen > payloadBytes.byteLength) {
-            throw new AuthenticationError("Truncated encrypted payload frame ciphertext");
+
+        if (expectedChunkCount !== undefined && chunkIndex !== expectedChunkCount) {
+            throw new AuthenticationError(
+                `Payload chunk count mismatch: expected ${expectedChunkCount}, got ${chunkIndex}`
+            );
         }
-        const cipherChunk = payloadBytes.subarray(pos, pos + cipherLen);
-        pos += cipherLen;
 
-        const isFinal = pos === payloadBytes.byteLength;
-        const aad = buildChunkAad(fileId, chunkIndex, isFinal);
-        const plain = await decryptAesGcmBytes(cipherChunk, iv, dek, aad, `chunk #${chunkIndex}`);
-        plainParts.push(plain);
-        chunkIndex++;
+        const file = await sink.closeAndGetFile();
+        return { file, cleanup: sink.cleanup };
+    } catch (err) {
+        await sink.abortAndCleanup();
+        throw err;
     }
-
-    if (expectedChunkCount !== undefined && chunkIndex !== expectedChunkCount) {
-        throw new AuthenticationError(
-            `Payload chunk count mismatch: expected ${expectedChunkCount}, got ${chunkIndex}`
-        );
-    }
-
-    return new Blob(plainParts, { type: "application/octet-stream" });
 }

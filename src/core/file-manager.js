@@ -9,7 +9,7 @@
  */
 import { sha256Hex } from "../engines/integrity/sha256.js";
 import { compareIntegrity } from "../engines/integrity/compare.js";
-import { sanitizeExportFilename, toBlob } from "./validation.js";
+import { IntegrityError, sanitizeExportFilename, toBlob } from "./validation.js";
 
 const EXTENSION_GROUPS = {
     png: { format: "PNG", mime: "image/png" },
@@ -443,11 +443,33 @@ export function attachEncryptedPayload(artifact, payload) {
     };
 }
 
-export async function attachReconstructedOutput(artifact, outputData, sourceLabel = "decode") {
-    const blob = toBlob(outputData, artifact.originalBytes.detectedMime || "application/octet-stream");
-    const comparison = await compareIntegrity(artifact.originalBytes.blob, blob, {
-        expectedSha256: artifact.originalBytes.sha256
-    });
+export async function attachReconstructedOutput(artifact, outputData, sourceLabel = "decode", options = {}) {
+    const mime = options.mime || artifact.originalBytes.detectedMime || "application/octet-stream";
+    const blob = toBlob(outputData, mime);
+
+    let comparison;
+    if (options.expectedSha256) {
+        const reconstructedSha256 = await sha256Hex(blob);
+        const expectedSize = options.expectedSize ?? blob.size;
+        const hashMatch = reconstructedSha256.toLowerCase() === String(options.expectedSha256).toLowerCase();
+        const sizeMatch = blob.size === expectedSize;
+        comparison = {
+            algorithm: "SHA-256",
+            exactMatch: hashMatch && sizeMatch,
+            hashMatch,
+            sizeMatch,
+            originalSize: expectedSize,
+            reconstructedSize: blob.size,
+            originalSha256: String(options.expectedSha256).toLowerCase(),
+            reconstructedSha256,
+            firstMismatch: null
+        };
+    } else {
+        comparison = await compareIntegrity(artifact.originalBytes.blob, blob, {
+            expectedSha256: artifact.originalBytes.sha256
+        });
+    }
+
     return {
         ...artifact,
         reconstructedOutput: {
@@ -455,13 +477,74 @@ export async function attachReconstructedOutput(artifact, outputData, sourceLabe
             size: blob.size,
             sha256: comparison.reconstructedSha256,
             matchesOriginal: comparison.exactMatch,
+            verifiedAgainst: options.expectedSha256 ? "manifest" : "artifact-original",
+            restoredFilename: options.restoredFilename || artifact.originalBytes.filename,
+            restoredMime: mime,
             comparison,
             sourceLabel,
             createdAt: new Date().toISOString()
         },
         operations: [
             ...artifact.operations,
-            { type: "reconstruct", sourceLabel, matchesOriginal: comparison.exactMatch, timestamp: new Date().toISOString() }
+            {
+                type: "reconstruct",
+                sourceLabel,
+                matchesOriginal: comparison.exactMatch,
+                verifiedAgainst: options.expectedSha256 ? "manifest" : "artifact-original",
+                timestamp: new Date().toISOString()
+            }
         ]
+    };
+}
+
+/**
+ * Verify a decrypted (and optionally decompressed) .flab payload against its
+ * authenticated manifest SHA-256/size and construct a clean FileArtifact with
+ * original filename and MIME metadata restored.
+ */
+export async function finalizeDecryptedFlabPayload(openedContainer, payloadBlob, sourceArtifact = null) {
+    const manifest = openedContainer?.manifest || {};
+    const mime = manifest.mime || "application/octet-stream";
+    const typedBlob = toBlob(payloadBlob, mime);
+    const actualSha256 = await sha256Hex(typedBlob);
+
+    if (manifest.original_sha256) {
+        if (actualSha256.toLowerCase() !== manifest.original_sha256.toLowerCase()) {
+            throw new IntegrityError(
+                `Decrypted payload SHA-256 (${actualSha256}) does not match authenticated container manifest digest (${manifest.original_sha256})`,
+                { expectedSha256: manifest.original_sha256, actualSha256 }
+            );
+        }
+    }
+
+    if (typeof manifest.original_size === "number" && typedBlob.size !== manifest.original_size) {
+        throw new IntegrityError(
+            `Decrypted payload size (${typedBlob.size} B) does not match authenticated manifest size (${manifest.original_size} B)`
+        );
+    }
+
+    const restoredName = manifest.original_name || "decrypted.bin";
+    const restoredArtifact = await createFileArtifact(typedBlob, {
+        name: restoredName,
+        mime
+    });
+
+    let updatedSourceArtifact = sourceArtifact;
+    if (sourceArtifact) {
+        updatedSourceArtifact = await attachReconstructedOutput(sourceArtifact, typedBlob, "decrypt:.flab", {
+            expectedSha256: manifest.original_sha256 || actualSha256,
+            expectedSize: typeof manifest.original_size === "number" ? manifest.original_size : typedBlob.size,
+            restoredFilename: restoredName,
+            mime
+        });
+    }
+
+    return {
+        restoredArtifact,
+        updatedSourceArtifact,
+        verifiedAgainstManifest: Boolean(manifest.original_sha256),
+        sha256: actualSha256,
+        filename: restoredName,
+        mime
     };
 }

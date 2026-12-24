@@ -36,7 +36,8 @@ Decoupled compression registry with configurable levels, savings metrics $\left(
 ### 3. Hybrid Cryptography & `.flab` Container (`src/engines/crypto/`, `src/core/container.js`)
 - **Device-Local Key (Primary):** Non-extractable `AES-GCM-256` `CryptoKey` stored in IndexedDB (`extractable: false`).
 - **Recovery Key (Optional):** 256-bit offline CSPRNG secret (`FLAB-XXXX-...`) downloadable as a `.flabkey` recovery sheet and never stored alongside encrypted containers by default (`PBKDF2-SHA-256`, `600,000` iterations).
-- **Per-File DEK & `.flab` v1 Binary Envelope:** Fresh 256-bit `AES-GCM` DEK per file wrapped independently by the Device Key and optional Recovery Key. Sensitive original filenames, MIME types, sizes, and operation histories are encrypted inside the private metadata block; the unencrypted outer routing header exposes only key/container routing fields.
+- **Per-File DEK & `.flab` v1 Binary Envelope:** Fresh 256-bit `AES-GCM` DEK per file wrapped independently by the Device Key and optional Recovery Key. Encryption and decryption stream incrementally in `4 MiB` frames via OPFS (`src/storage/opfs.js`, `src/engines/crypto/aes-gcm.js`), with bounded PBKDF2 iterations (`10,000–2,000,000`), KDF parameter AAD authentication, and strict container schema validation. Sensitive original filenames, MIME types, sizes, and operation histories are encrypted inside the private metadata block; the unencrypted outer routing header exposes only key/container routing fields.
+- **Imported `.flab` Manifest Verification:** Decrypting an imported `.flab` file verifies decrypted bytes against the authenticated manifest's `original_sha256` and restores the original filename and MIME metadata (`finalizeDecryptedFlabPayload`).
 - **Explicit Failure & Key Rotation:** Missing device keys raise `MissingDeviceKeyError` rather than silently generating replacement keys. Device Key wrappers can be rotated without re-encrypting file payloads.
 
 ### 4. Source Code Obfuscation (`src/engines/obfuscation/`)
@@ -87,9 +88,9 @@ powershell -ExecutionPolicy Bypass -File ".\scripts\setup-vendor.ps1"
 filelab/
 ├── index.html                  # App shell & local CodeMirror import map
 ├── manifest.json               # PWA web app manifest
-├── service-worker.js           # Same-origin offline cache (filelab-offline-v2)
-├── precache-manifest.json      # Offline precache inventory (542 assets)
-├── serve.ps1                   # Local HTTP server with MIME & 206 Range support
+├── service-worker.js           # Same-origin offline cache (filelab-offline-v4, Range synthesis)
+├── precache-manifest.json      # Tiered offline precache manifest (277 core, 191 optional)
+├── serve.ps1                   # Hardened local HTTP server (canonical root + reparse guard, 206 Range)
 ├── scripts/
 │   └── setup-vendor.ps1        # Offline npm package & importmap vendor fetcher
 ├── assets/
@@ -115,7 +116,7 @@ filelab/
     ├── index.html              # In-browser automated test runner UI
     ├── runner.js
     ├── roundtrip/              # encoding.test.js, languages.test.js, compression.test.js
-    ├── security/               # crypto.test.js
+    ├── security/               # crypto.test.js, server.test.ps1 (path traversal & Range)
     ├── unit/                   # obfuscation.test.js
     └── integration/            # pipeline.test.js
 ```
@@ -124,13 +125,20 @@ filelab/
 
 ## Testing & Verification
 
-Open `http://127.0.0.1:4173/tests/index.html` in a browser to execute the automated browser test suite (`26` test cases across roundtrip `SHA-256` identity, security tamper/key-loss checks, obfuscation, chained pipelines, Web Workers, storage, and zero-CDN asset checks).
+1. **Server Security Suite (PowerShell):**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File ".\tests\security\server.test.ps1"
+   ```
+   Verifies `14` path-containment and HTTP Range checks (`..`, sibling-prefix paths, URL-encoded traversal, NTFS ADS colons, drive prefixes, directory junction escapes, `206`, and `416`).
+
+2. **Browser & Offline Test Suite:**
+   Open `http://127.0.0.1:4173/tests/index.html` in a browser to execute all `30` test cases across lossless roundtrip `SHA-256` identity, decompression bomb limits (`128 MiB` default cap), `.flab` adversarial parsing & tamper/key-loss checks, PBKDF2 bounds & `600,000`-iteration recovery, multi-chunk OPFS streaming, imported `.flab` manifest verification, obfuscation, chained reversible pipelines, Web Workers, HTTP `206` Range Service Worker handling, PDF `PDFDataRangeTransport`, and zero-CDN asset checks.
 
 ### Security & Engineering Notes
 - **Browser Key Boundary:** Non-extractable `CryptoKey`s in IndexedDB block direct JavaScript key export via Web Crypto, but remain bound to the browser profile rather than hardware HSMs. WebAuthn capability is probed honestly without assuming universal PRF derivation across authenticators.
 - **Brainfuck Limits:** Brainfuck generation enforces a `256 KiB` default guardrail and reconstructs bytes inside an isolated, zero-I/O, `80,000,000`-step-capped tape VM.
 - **C/C++ Obfuscation Scope:** Browser-side C/C++ obfuscation is lexical and preprocessor-safe; full control-flow flattening requires native compiler tooling (e.g., LLVM passes).
-- **Offline Reload Verification:** The automated test suite (`26/26` pass) and Service Worker precaching (`543` cached entries in browser Storage while serving locally) were verified under `http://127.0.0.1:4173/`; after stopping `serve.ps1`, confirm offline reload manually in your browser once cached.
+- **Offline Reload Verification:** Verified `30/30` automated browser tests both online (`7362.3 ms`) and completely offline with `serve.ps1` stopped (`719 ms` reload, `7057.5 ms` test run, `Active & Controlling — Complete (277/277 core, 191/191 optional)`), plus offline UI boot (`1011 ms`) and Converter `SHA-256` roundtrip verification.
 
 ---
 

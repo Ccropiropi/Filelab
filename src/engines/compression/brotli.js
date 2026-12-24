@@ -2,7 +2,7 @@
  * FILELAB Compression Engine — Brotli WASM Adapter
  */
 import brotliPromise from "../../../vendor/codecs/brotli-wasm/index.web.js";
-import { toUint8Array, ValidationError } from "../../core/validation.js";
+import { resolveMaxDecompressedBytes, toUint8Array, ValidationError } from "../../core/validation.js";
 
 let brotliInstance = null;
 
@@ -28,10 +28,15 @@ export const brotliAdapter = {
         return brotli.compress(bytes, { quality });
     },
 
-    async decompress(input) {
+    async decompress(input, options = {}) {
         const brotli = await getBrotli();
         const bytes = await toUint8Array(input);
         if (bytes.length === 0) throw new ValidationError("Cannot decompress empty Brotli input");
-        return brotli.decompress(bytes);
+        const maxOutputBytes = resolveMaxDecompressedBytes(options);
+        const out = brotli.decompress(bytes);
+        if (out.byteLength > maxOutputBytes) {
+            throw new ValidationError(`Decompressed Brotli output (${out.byteLength} B) exceeds safety limit (${maxOutputBytes} B)`);
+        }
+        return out;
     }
 };

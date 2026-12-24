@@ -80,6 +80,30 @@ function parseCsvRows(text, maxRows = 500) {
     return rows;
 }
 
+export function createBlobRangeTransport(pdfjsLib, blob, chunkSize = 256 * 1024) {
+    class BlobDataRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+        constructor(fileBlob, initialChunk) {
+            super(fileBlob.size, initialChunk, false);
+            this._blob = fileBlob;
+        }
+
+        requestDataRange(begin, end) {
+            const clampedEnd = Math.min(this._blob.size, end);
+            this._blob.slice(begin, clampedEnd).arrayBuffer().then((buf) => {
+                this.onDataRange(begin, new Uint8Array(buf));
+            }).catch(() => {
+                this.onDataRange(begin, null);
+            });
+        }
+    }
+
+    const headLen = Math.min(blob.size, chunkSize);
+    return blob.slice(0, headLen).arrayBuffer().then((buf) => {
+        const transport = new BlobDataRangeTransport(blob, new Uint8Array(buf));
+        return transport;
+    });
+}
+
 async function renderPdfDocument(container, blob) {
     container.innerHTML = `
         <div class="viewer-toolbar">
@@ -102,9 +126,10 @@ async function renderPdfDocument(container, blob) {
     const pdfjsLib = await import("/vendor/parsers/pdfjs-dist/build/pdf.min.mjs");
     pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/parsers/pdfjs-dist/build/pdf.worker.min.mjs";
 
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const rangeTransport = await createBlobRangeTransport(pdfjsLib, blob);
     const doc = await pdfjsLib.getDocument({
-        data: bytes,
+        length: blob.size,
+        range: rangeTransport,
         cMapUrl: "/vendor/parsers/pdfjs-dist/cmaps/",
         cMapPacked: true,
         standardFontDataUrl: "/vendor/parsers/pdfjs-dist/standard_fonts/",

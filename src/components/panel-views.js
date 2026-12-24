@@ -11,7 +11,8 @@ import {
     attachReconstructedOutput,
     attachTextualRepresentation,
     attachTransformedPayload,
-    createFileArtifact
+    createFileArtifact,
+    finalizeDecryptedFlabPayload
 } from "../core/file-manager.js";
 import { sanitizeExportFilename } from "../core/validation.js";
 import { representationRegistry } from "../engines/encoding/registry.js";
@@ -583,8 +584,9 @@ export async function renderEncryptionPanel(container, artifact) {
     }
     if (artifact.reconstructedOutput?.sourceLabel === "decrypt:.flab") {
         const ro = artifact.reconstructedOutput;
+        const scopeLabel = ro.verifiedAgainst === "manifest" ? "Container Manifest" : "Original Artifact";
         persistentStatusBlocks.push(
-            `<div class="alert ${ro.matchesOriginal ? "alert-success" : "alert-info"}"><strong>Decrypted .flab Payload</strong> (${formatByteSize(ro.size)}) · SHA-256: <span class="mono">${escapeHtml(ro.sha256)}</span> · Matches Original: <strong>${ro.matchesOriginal}</strong></div>`
+            `<div class="alert ${ro.matchesOriginal ? "alert-success" : "alert-danger"}"><strong>Decrypted .flab Payload (${escapeHtml(ro.restoredFilename || "restored")})</strong> (${formatByteSize(ro.size)}) · MIME: <span class="mono">${escapeHtml(ro.restoredMime || "application/octet-stream")}</span> · SHA-256: <span class="mono">${escapeHtml(ro.sha256)}</span> · Matches ${scopeLabel}: <strong>${ro.matchesOriginal}</strong></div>`
         );
     }
     statusEl.innerHTML = persistentStatusBlocks.join("");
@@ -645,6 +647,9 @@ export async function renderEncryptionPanel(container, artifact) {
     container.querySelector('[data-act="decrypt-flab"]').onclick = async () => {
         try {
             const active = appState.getActiveArtifact();
+            const isImportedContainer =
+                !active.encryptedPayload &&
+                (active.originalBytes.detectedFormat === "FLAB Container" || active.originalBytes.rawExtension === "flab");
             const targetBlob = active.encryptedPayload?.blob || active.originalBytes.blob;
             const opened = await openFlabContainer(targetBlob, { recoveryKey: recInput.value.trim() || null });
             let payloadBlob = opened.payloadBlob;
@@ -652,9 +657,20 @@ export async function renderEncryptionPanel(container, artifact) {
                 const decompressed = await compressionRegistry.get(opened.manifest.compression).decompress(payloadBlob);
                 payloadBlob = new Blob([decompressed], { type: opened.manifest.mime || "application/octet-stream" });
             }
-            const updated = await attachReconstructedOutput(active, payloadBlob, "decrypt:.flab");
-            await appState.updateActiveArtifact(updated, `Decrypted .flab container (${opened.manifest.original_name})`);
-            downloadBlob(payloadBlob, opened.manifest.original_name || "decrypted.bin", opened.manifest.mime);
+
+            const finalized = await finalizeDecryptedFlabPayload(opened, payloadBlob, active);
+            await appState.updateActiveArtifact(
+                finalized.updatedSourceArtifact,
+                `Decrypted .flab container (${finalized.filename})`
+            );
+
+            // When an existing .flab was imported directly, also open the decrypted output as its own clean tab
+            // with restored filename, MIME type, and sniffed format.
+            if (isImportedContainer && finalized.restoredArtifact) {
+                await appState.openArtifact(finalized.restoredArtifact);
+            }
+
+            downloadBlob(finalized.restoredArtifact.originalBytes.blob, finalized.filename, finalized.mime);
         } catch (err) {
             statusEl.innerHTML = `<div class="alert alert-danger"><strong>${escapeHtml(err.code || err.name)}:</strong> ${escapeHtml(err.message)}</div>`;
         }
@@ -1006,6 +1022,7 @@ export async function renderSettingsPanel(container, { installPromptEvent, trigg
     const stats = await getStorageStats();
     const swStatus = navigator.serviceWorker?.controller ? "Active & Controlling" : "Registered / Loading";
     let cachedCount = 0;
+    let precacheSummary = "Checking...";
     if (typeof caches !== "undefined") {
         try {
             const names = (await caches.keys()).filter((k) => k.startsWith("filelab-offline-"));
@@ -1013,7 +1030,18 @@ export async function renderSettingsPanel(container, { installPromptEvent, trigg
                 const cache = await caches.open(n);
                 cachedCount += (await cache.keys()).length;
             }
-        } catch {}
+            const statusResp = await caches.match("/__filelab_precache_status__");
+            if (statusResp) {
+                const st = await statusResp.json();
+                precacheSummary = st.complete
+                    ? `Complete (${st.requiredCached}/${st.requiredTotal} core, ${st.optionalCached}/${st.optionalTotal} optional)`
+                    : `Incomplete (${st.requiredCached}/${st.requiredTotal} core)`;
+            } else {
+                precacheSummary = `${cachedCount} cached asset(s)`;
+            }
+        } catch {
+            precacheSummary = `${cachedCount} cached asset(s)`;
+        }
     }
 
     container.innerHTML = `
@@ -1034,7 +1062,7 @@ export async function renderSettingsPanel(container, { installPromptEvent, trigg
                 <tbody>
                     <tr><th>Estimated Storage</th><td>${formatByteSize(stats.usageBytes)} / ${formatByteSize(stats.quotaBytes)} (${stats.percentUsed}%)</td></tr>
                     <tr><th>OPFS Support</th><td>${stats.opfsSupported ? "Supported (Active)" : "Fallback to IndexedDB"}</td></tr>
-                    <tr><th>Service Worker</th><td>${swStatus} (${cachedCount} precached asset(s))</td></tr>
+                    <tr><th>Service Worker</th><td>${swStatus} — ${escapeHtml(precacheSummary)}</td></tr>
                     <tr><th>Stored Keys / Projects</th><td>${stats.storedKeyCount} key(s) · ${stats.savedProjectCount} saved project(s) · ${stats.savedPipelineCount} preset(s)</td></tr>
                 </tbody>
             </table>

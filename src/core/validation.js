@@ -125,6 +125,17 @@ export function toBlob(data, mime = "application/octet-stream") {
     throw new ValidationError("Expected Blob, Uint8Array, or ArrayBuffer");
 }
 
+export const DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024; // 128 MiB default guard
+
+export function resolveMaxDecompressedBytes(options = {}) {
+    const raw = options?.maxOutputBytes;
+    if (raw === undefined || raw === null) return DEFAULT_MAX_DECOMPRESSED_BYTES;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+        throw new ValidationError(`Invalid maxOutputBytes limit: ${raw}`);
+    }
+    return Math.floor(raw);
+}
+
 /**
  * Normalize input into Uint8Array.
  * @param {Blob|Uint8Array|ArrayBuffer} data
